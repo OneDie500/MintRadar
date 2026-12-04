@@ -611,15 +611,20 @@ type ScanResult = { ok?: boolean; error?: string; data?: { status?: string; mess
 type ScanCapture = { id: string; image: string; matched: boolean; status: "identifying" | "review" | "error" | "added"; result?: ScanResult; error?: string; selectedIndex: number };
 
 function scanCandidatePrice(candidate: ScanCandidate): ScanPrice | null {
-  return candidate.prices?.find(price => price.printing === candidate.suggested_printing) ?? candidate.prices?.[0] ?? null;
+  if (!candidate.suggested_printing) return null;
+  const matches = candidate.prices?.filter(price => price.printing === candidate.suggested_printing) ?? [];
+  const price = matches.length === 1 ? matches[0] : null;
+  return price && typeof price.market_price === "number" && Number.isFinite(price.market_price) && price.market_price >= 0 ? price : null;
 }
-function scanGameType(candidate: ScanCandidate): CatalogType {
-  const slug = (candidate.game?.slug ?? candidate.game?.name ?? "").toLowerCase();
-  if (slug.includes("magic")) return "Magic: The Gathering";
-  if (slug.includes("yugioh") || slug.includes("yu-gi")) return "Yu-Gi-Oh!";
-  if (slug.includes("lorcana")) return "Lorcana";
-  if (slug.includes("onepiece") || slug.includes("one piece")) return "One Piece";
-  return "Pokemon";
+function scanGameType(candidate: ScanCandidate): CatalogType | null {
+  switch (candidate.game?.slug) {
+    case "pokemon": return "Pokemon";
+    case "magic": return "Magic: The Gathering";
+    case "yugioh": return "Yu-Gi-Oh!";
+    case "lorcana": return "Lorcana";
+    case "onepiece": return "One Piece";
+    default: return null;
+  }
 }
 function dataUrlToFile(dataUrl: string): File {
   const [header, base64] = dataUrl.split(",");
@@ -672,6 +677,16 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
   const [identifying, setIdentifying] = useState(false);
   const scanRequestRef = useRef(false);
   const scanSessionRef = useRef(0);
+  const scanAbortRef = useRef<AbortController | null>(null);
+  const cameraEpochRef = useRef(0);
+  const confirmedRef = useRef(new Set<string>());
+  function cancelScan() {
+    scanSessionRef.current += 1;
+    scanAbortRef.current?.abort();
+    scanAbortRef.current = null;
+    scanRequestRef.current = false;
+    setIdentifying(false);
+  }
 
   const totals = useMemo(() => rows.reduce((sum, row) => {
     const value = Math.max(0, numericValue(row.marketValue));
@@ -694,6 +709,11 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
   }
   function addRow(card: CatalogCard | null = null) {
     setRows(current => [...current, { ...newRow(), card, percentage: defaultPercentage }]);
+  }
+  function addManualCard() {
+    const name = window.prompt("Card name (include set, number and variant if known)")?.trim();
+    if (!name) return;
+    addRow({ external_id: `manual-${crypto.randomUUID()}`, data_source: "manual", name, category: "manual" });
   }
   function removeRow(id: string) {
     setRows(current => current.length === 1 ? [{ ...newRow(), percentage: defaultPercentage }] : current.filter(row => row.localId !== id));
@@ -719,11 +739,13 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
     setTargetInventory(null);
     setTargetPrice("");
     stopCamera();
-    scanSessionRef.current += 1;
+    cancelScan();
+    confirmedRef.current.clear();
     setCaptures([]);
     setSelectedCaptureId(null);
   }
   function stopCamera() {
+    cameraEpochRef.current += 1;
     if (detectionTimerRef.current) { clearInterval(detectionTimerRef.current); detectionTimerRef.current = null; }
     stableFramesRef.current = 0;
     if (nativeTimerRef.current) {
@@ -752,6 +774,7 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
     if (nativeBusyRef.current || scanRequestRef.current) return;
     stopCamera();
 
+    const epoch = cameraEpochRef.current;
     // Prefer the WebView camera: it renders INSIDE the scanner frame, so the
     // alignment guides and capture control remain visible on an iPhone.
     if (navigator.mediaDevices?.getUserMedia) {
@@ -760,12 +783,14 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
           video: { facingMode: { ideal: "environment" }, width: { ideal: 1280 }, height: { ideal: 1920 } },
           audio: false,
         });
+        if (epoch !== cameraEpochRef.current) { stream.getTracks().forEach(track => track.stop()); return; }
         streamRef.current = stream;
         setCameraGeneration(current => current + 1);
         setCameraBackend("web");
         setScannerOpen(true);
         return;
       } catch (error) {
+        if (epoch !== cameraEpochRef.current) return;
         if (!Capacitor.isNativePlatform()) {
           setCameraError(error instanceof Error ? error.message : "Camera permission denied.");
           return;
@@ -796,6 +821,7 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
 
   function changeScannerMode(next: ScanMode) {
     if (next === scanMode) return;
+    cancelScan();
     stopCamera();
     setSelectedCaptureId(null);
     setQrCandidate(null);
@@ -1003,6 +1029,9 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [scannerOpen, cameraBackend, selectedCaptureId, scanMode, qrCandidate]);
   useEffect(() => () => {
+    cameraEpochRef.current += 1;
+    scanSessionRef.current += 1;
+    scanAbortRef.current?.abort();
     if (nativeTimerRef.current) clearTimeout(nativeTimerRef.current);
     if (detectionTimerRef.current) clearInterval(detectionTimerRef.current);
     streamRef.current?.getTracks().forEach(track => track.stop());
@@ -1018,6 +1047,9 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
     const id = crypto.randomUUID();
     const session = scanSessionRef.current;
     scanRequestRef.current = true;
+    const controller = new AbortController();
+    scanAbortRef.current = controller;
+    const timeout = setTimeout(() => controller.abort(), 60000);
     setIdentifying(true);
     setCameraError("");
     setCaptures(current => [...current, { id, image, matched: false, status: "identifying", selectedIndex: 0 }]);
@@ -1029,7 +1061,11 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
       if (file.size > 8 * 1024 * 1024) throw new Error("Captured image is too large (8 MB maximum).");
       const form = new FormData();
       form.append("image", file);
-      const response = await fetch("/api/scanner/identify", { method: "POST", body: form, cache: "no-store" });
+      if (!vendorId) throw new Error("Select an active vendor before scanning.");
+      const { data: { session: authSession }, error: authError } = await supabase.auth.getSession();
+      if (authError || !authSession?.access_token) throw new Error("Sign in again to scan cards.");
+      if (controller.signal.aborted || session !== scanSessionRef.current) return;
+      const response = await fetch("/api/scanner/identify", { method: "POST", body: form, cache: "no-store", signal: controller.signal, headers: { Authorization: `Bearer ${authSession.access_token}`, "X-MintRadar-Vendor-Id": vendorId } });
       const payload = await response.json() as ScanResult;
       if (!response.ok || !payload.ok) throw new Error(payload.error || "Card recognition failed.");
       if (session !== scanSessionRef.current) return;
@@ -1045,19 +1081,25 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
         ...item, status: "error", error: error instanceof Error ? error.message : "Card recognition failed.",
       } : item));
     } finally {
-      scanRequestRef.current = false;
-      if (session === scanSessionRef.current) setIdentifying(false);
+      clearTimeout(timeout);
+      if (scanAbortRef.current === controller) {
+        scanAbortRef.current = null;
+        scanRequestRef.current = false;
+        if (session === scanSessionRef.current) setIdentifying(false);
+      }
     }
   }
 
   function confirmScan(capture: ScanCapture) {
     if (capture.matched || capture.status !== "review") return;
     const candidate = capture.result?.data?.candidates?.[capture.selectedIndex];
-    if (!candidate?.name || !candidate.number) return;
+    if (!candidate?.name || !candidate.number || !candidate.set?.name || !Number.isSafeInteger(candidate.card_id) || (candidate.card_id ?? 0) <= 0 || confirmedRef.current.has(capture.id)) return;
     const price = scanCandidatePrice(candidate);
     const gameType = scanGameType(candidate);
+    if (!gameType) return;
+    confirmedRef.current.add(capture.id);
     const card: CatalogCard = {
-      external_id: candidate.tcgplayer_id != null ? `tcgplayer-${candidate.tcgplayer_id}` : `tcgapi-${candidate.card_id ?? crypto.randomUUID()}`,
+      external_id: candidate.tcgplayer_id != null ? `tcgplayer-${candidate.tcgplayer_id}` : `tcgapi-${candidate.card_id}`,
       data_source: "tcgapi", name: candidate.name, set_name: candidate.set?.name ?? "",
       card_number: candidate.number, image_url: candidate.image_url ?? null,
       category: gameType, rarity: candidate.rarity ?? null,
@@ -1105,11 +1147,11 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
     <button type="button" onClick={() => { setView("scanner"); setOpen(true); }} className="rounded-xl border border-emerald-400/30 bg-zinc-950 px-6 py-4 text-center font-black text-emerald-300 transition hover:bg-zinc-900">
       Scanner
     </button>
-    {open && <div className="fixed inset-0 z-[100] flex bg-[#090d16]" onMouseDown={event => { if (event.target === event.currentTarget) { stopCamera(); setOpen(false); } }}>
+    {open && <div className="fixed inset-0 z-[100] flex bg-[#090d16]" onMouseDown={event => { if (event.target === event.currentTarget) { cancelScan(); stopCamera(); setSelectedCaptureId(null); setOpen(false); } }}>
       <div role="dialog" aria-modal="true" aria-label="MintRadar Deal Analyzer V2" className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[#090d16] text-white">
         <header className="z-20 flex shrink-0 items-center justify-between gap-4 border-b border-zinc-800 bg-[#090d16] px-4 py-3">
           <div><p className="text-xs font-black uppercase tracking-[0.2em] text-emerald-400">MintRadar • Vendor Tools</p><h2 className="mt-1 text-2xl font-black sm:text-3xl">MintRadar Scanner</h2><p className="mt-1 text-sm text-zinc-500">Scan customer cards, add them intentionally, then review the deal.</p></div>
-          <button type="button" aria-label="Close Deal Analyzer" onClick={() => { stopCamera(); setOpen(false); }} className="rounded-full border border-zinc-800 px-3 py-1.5 text-xl text-zinc-400">×</button>
+          <button type="button" aria-label="Close Deal Analyzer" onClick={() => { cancelScan(); stopCamera(); setSelectedCaptureId(null); setOpen(false); }} className="rounded-full border border-zinc-800 px-3 py-1.5 text-xl text-zinc-400">×</button>
         </header>
         <div className="min-h-0 flex-1 overflow-y-auto p-3 sm:p-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1118,8 +1160,8 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
           </div>
           {addedNotice && view === "scanner" && <div role="status" className="rounded-xl border border-emerald-400/40 bg-emerald-400/10 px-4 py-3 text-sm font-black text-emerald-300">✓ Card Added! {addedNotice} · Summary ({dealCards.length})</div>}
           {view === "summary" && <div className="space-y-5">
-            <section className="rounded-2xl border border-zinc-800 bg-black p-4"><div className="flex items-center justify-between"><h3 className="text-xl font-black">Customer Cards <span className="text-emerald-400">({dealCards.length})</span></h3><button type="button" onClick={() => setView("scanner")} className={buttonClass}>Scan More</button></div>
-              {dealCards.length === 0 ? <p className="mt-4 text-sm text-zinc-500">No cards added yet. Scan a card and tap Add Card.</p> : <div className="mt-4 space-y-3">{dealCards.map(row => <div key={row.localId} className="flex items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-950 p-3"><div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg bg-black"><ResilientCardImage src={row.card?.image_url} name={row.card?.name} setName={row.card?.set_name} cardNumber={row.card?.card_number} category={row.card?.category} dataSource={row.card?.data_source} externalId={row.card?.external_id}/></div><div className="min-w-0 flex-1"><p className="font-black">{row.card?.name}</p><p className="text-xs text-zinc-400">{row.card?.set_name} · #{row.card?.card_number} · {row.card?.finish || "Raw"}</p><label className="mt-2 block text-xs text-zinc-400">Market price ($)<input type="number" min="0" step="0.01" value={row.marketValue} onChange={e => updateRow(row.localId, { marketValue: e.target.value })} className={`${inputClass} mt-1 max-w-36`}/></label></div><div className="text-right"><strong className="text-lg text-emerald-400">{money(Math.max(0, numericValue(row.marketValue)))}</strong><button type="button" onClick={() => removeRow(row.localId)} className="mt-3 block text-xs text-red-300">Remove</button></div></div>)}</div>}
+            <section className="rounded-2xl border border-zinc-800 bg-black p-4"><div className="flex items-center justify-between"><h3 className="text-xl font-black">Customer Cards <span className="text-emerald-400">({dealCards.length})</span></h3><button type="button" onClick={() => setView("scanner")} className={buttonClass}>Scan More</button><button type="button" onClick={addManualCard} className={buttonClass}>Add Manually</button></div>
+              {dealCards.length === 0 ? <p className="mt-4 text-sm text-zinc-500">No cards added yet. Scan a card and tap Add Card.</p> : <div className="mt-4 space-y-3">{dealCards.map(row => <div key={row.localId} className="flex flex-wrap items-center gap-3 rounded-xl border border-zinc-800 bg-zinc-950 p-3"><div className="h-24 w-16 shrink-0 overflow-hidden rounded-lg bg-black"><ResilientCardImage src={row.card?.image_url} name={row.card?.name} setName={row.card?.set_name} cardNumber={row.card?.card_number} category={row.card?.category} dataSource={row.card?.data_source} externalId={row.card?.external_id}/></div><div className="min-w-0 flex-1"><p className="font-black">{row.card?.name}</p><p className="text-xs text-zinc-400">{row.card?.set_name} · #{row.card?.card_number} · {row.card?.finish || "Raw"}</p><label className="mt-2 block text-xs text-zinc-400">Market price ($)<input type="number" min="0" step="0.01" value={row.marketValue} onChange={e => updateRow(row.localId, { marketValue: e.target.value })} className={`${inputClass} mt-1 max-w-36`}/></label></div><div className="text-right"><strong className="text-lg text-emerald-400">{money(Math.max(0, numericValue(row.marketValue)))}</strong><button type="button" onClick={() => removeRow(row.localId)} className="mt-3 block text-xs text-red-300">Remove</button></div>{row.card && <div className="w-full"><TradeCompButtons card={row.card}/></div>}</div>)}</div>}
               <div className="mt-4 flex justify-between border-t border-zinc-800 pt-4"><span className="font-bold">Total Market Value</span><strong className="text-2xl text-emerald-400">{money(totals.market)}</strong></div>
             </section>
             <section className="rounded-2xl border border-zinc-800 bg-black p-4"><h3 className="text-lg font-black">Offer Preview</h3><div className="mt-4 grid gap-4 sm:grid-cols-2">{([{ title: "Cash Offer", value: cashRate, change: setCashRate, presets: [60,65,70,75,80], amount: cashOffer, label: "Pay Customer" }, { title: "Trade Credit", value: tradeRate, change: setTradeRate, presets: [70,75,80,85,90], amount: tradeCredit, label: "Available Trade Credit" }] as const).map(option => <div key={option.title} className="rounded-xl border border-zinc-800 bg-zinc-950 p-4"><label className="text-sm font-black">{option.title} (%)<input type="number" min="0" max="100" step="any" value={option.value} onChange={e => option.change(clampPercentage(Number(e.target.value)))} className={`${inputClass} mt-2`}/></label><div className="mt-3 flex flex-wrap gap-2">{option.presets.map(rate => <button type="button" key={rate} onClick={() => option.change(rate)} className={buttonClass}>{rate}%</button>)}</div><p className="mt-4 text-xs text-zinc-400">{option.label}</p><p className="text-3xl font-black text-emerald-400">{money(option.amount)}</p></div>)}</div></section>
@@ -1134,7 +1176,7 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
           {view === "scanner" && <div className="flex min-h-full flex-col">
           <section className="flex flex-1 flex-col rounded-2xl bg-[#090d16] p-1">
             <div className="flex flex-wrap items-center justify-between gap-3">
-              <div><h3 className="text-lg font-black">MintRadar Live Scanner</h3><p className="text-xs text-zinc-500">{scanMode === "cards" ? "Identify customer cards and check market prices." : "Scan a MintRadar inventory label into this same transaction. No recognition credits used."}</p></div>
+              <div><h3 className="text-lg font-black">MintRadar Live Scanner</h3><p className="text-xs text-zinc-500">{scanMode === "cards" ? "Identify customer cards, then verify market prices." : "Scan a MintRadar inventory label into this same transaction. No recognition credits used."}</p></div>
 
             </div>
             <div className="mx-auto mt-3 flex w-full max-w-lg rounded-xl border border-slate-700 bg-slate-950 p-1" role="group" aria-label="Scanner mode">
@@ -1171,16 +1213,16 @@ export default function DealAnalyzer({ inventory, vendorId }: { inventory: Vendo
               {cameraError && <button type="button" onClick={() => void startCamera()} className="mt-3 w-full rounded-xl bg-sky-500 px-4 py-3 font-black text-white">Retry Camera</button>}
             </div>
             {scanMode === "cards" && selectedCapture && <div className="sticky bottom-0 z-20 mt-3 rounded-2xl border border-slate-700 bg-[#121c2b] p-4 shadow-2xl">
-              <div className="flex items-center justify-between gap-2"><p className="text-sm font-black">{selectedCapture.status === "identifying" ? "Identifying your card..." : selectedCapture.matched ? "Card added to deal" : "Review Card Match"}</p><button type="button" onClick={() => { setCaptures(current => current.filter(c => c.id !== selectedCapture.id)); setSelectedCaptureId(null); }} className={buttonClass}>Dismiss</button></div>
-              {selectedCapture.status === "identifying" && <p className="mt-3 text-sm text-emerald-300">Checking card identity and current market pricing...</p>}
+              <div className="flex items-center justify-between gap-2"><p className="text-sm font-black">{selectedCapture.status === "identifying" ? "Identifying your card..." : selectedCapture.matched ? "Card added to deal" : "Review Card Match"}</p><button type="button" onClick={() => { cancelScan(); setCaptures(current => current.filter(c => c.id !== selectedCapture.id)); setSelectedCaptureId(null); }} className={buttonClass}>Dismiss</button></div>
+              {selectedCapture.status === "identifying" && <p className="mt-3 text-sm text-emerald-300">Checking card identity...</p>}
               {selectedCapture.error && <p role="alert" className="mt-3 text-sm text-amber-300">{selectedCapture.error}</p>}
               {selectedCapture.result?.data?.status === "ambiguous" && <p className="mt-2 text-xs text-amber-300">Multiple possible matches. Verify the exact printing before confirming.</p>}
               {(selectedCapture.result?.data?.candidates?.length ?? 0) > 1 && !selectedCapture.matched && <div className="mt-3 space-y-2">{selectedCapture.result?.data?.candidates?.map((candidate, index) => <button key={`${candidate.card_id ?? index}-${index}`} type="button" onClick={() => setCaptures(current => current.map(c => c.id === selectedCapture.id ? { ...c, selectedIndex: index } : c))} className={`block w-full rounded-lg border p-2 text-left text-xs ${selectedCapture.selectedIndex === index ? "border-emerald-400 text-emerald-200" : "border-zinc-800 text-zinc-400"}`}>{candidate.name} · {candidate.set?.name} · #{candidate.number}</button>)}</div>}
               {selectedCandidate && <div className="mt-3 flex gap-4"><div className="h-36 w-24 shrink-0 overflow-hidden rounded-lg bg-black">{selectedCandidate.image_url ? <img src={selectedCandidate.image_url} alt={selectedCandidate.name ?? "Matched card"} className="h-full w-full object-contain"/> : <img src={selectedCapture.image} alt="Captured card" className="h-full w-full object-contain"/>}</div><div className="min-w-0 flex-1"><p className="font-black">{selectedCandidate.name}</p><p className="mt-1 text-xs text-zinc-400">{selectedCandidate.set?.name} · #{selectedCandidate.number}</p><p className="mt-1 text-xs text-zinc-500">{selectedCandidate.rarity} · {selectedPrice?.printing ?? selectedCandidate.suggested_printing ?? "Printing not specified"}</p><p className="mt-3 text-xs text-zinc-500">TCGplayer Market Price</p><p className="text-2xl font-black text-emerald-400">{typeof selectedPrice?.market_price === "number" ? money(selectedPrice.market_price) : "Not available"}</p><p className="mt-1 text-xs text-zinc-500">Offer at {defaultPercentage}%: {typeof selectedPrice?.market_price === "number" ? money(selectedPrice.market_price * defaultPercentage / 100) : "Enter market price manually"}</p></div></div>}
-              {typeof selectedCapture.result?.meta?.scans_remaining === "number" && <p className="mt-2 text-xs text-zinc-500">API test credits remaining: {selectedCapture.result.meta.scans_remaining}</p>}
+              {typeof selectedCapture.result?.meta?.scans_remaining === "number" && <p className="mt-2 text-xs text-zinc-500">Recognition credits remaining: {selectedCapture.result.meta.scans_remaining}</p>}
               <div className="mt-4 grid grid-cols-2 gap-3">
                 <button type="button" disabled={identifying || nativeCameraBusy} onClick={() => { setAddedNotice(""); setSelectedCaptureId(null); void startCamera(); }} className={buttonClass}>Scan More</button>
-                <button type="button" disabled={selectedCapture.status !== "review" || !selectedCandidate?.name || !selectedCandidate.number} onClick={() => confirmScan(selectedCapture)} className="rounded-xl bg-sky-500 px-6 py-3 font-black text-white disabled:opacity-40">{selectedCapture.matched ? "✓ Card Added" : "Add Card"}</button>
+                <button type="button" disabled={selectedCapture.status !== "review" || !selectedCandidate?.name || !selectedCandidate.number || !scanGameType(selectedCandidate)} onClick={() => confirmScan(selectedCapture)} className="rounded-xl bg-sky-500 px-6 py-3 font-black text-white disabled:opacity-40">{selectedCapture.matched ? "✓ Card Added" : "Add Card"}</button>
               </div>
               <button type="button" onClick={() => { stopCamera(); setView("summary"); }} className="mt-3 w-full rounded-xl border border-slate-600 py-3 text-sm font-black">Summary ({dealCards.length})</button>
             </div>}

@@ -1,3 +1,4 @@
+import { getMarketRows, marketErrorStatus, requireMarketAccess } from "@/lib/tcgapi-market";
 
 import { NextRequest, NextResponse } from "next/server";
 import { createClient } from "@supabase/supabase-js";
@@ -29,14 +30,6 @@ type ProviderLink = {
   provider_product_id: string | null;
   product_url: string | null;
   match_status: string | null;
-};
-
-type PriceRow = {
-  printing?: string | null;
-  market_price?: number | null;
-  low_price?: number | null;
-  market_price_as_of?: string | null;
-  last_updated_at?: string | null;
 };
 
 type PrintingKind =
@@ -185,9 +178,9 @@ export async function GET(req: NextRequest) {
 
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const service = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  const key = process.env.TCG_API_KEY;
+  try { requireMarketAccess(); } catch (error) { return reply("Market pricing is not authorized or configured.", marketErrorStatus(error)); }
 
-  if (!url || !service || !key) {
+  if (!url || !service) {
     return reply("Market pricing is not configured.", 503);
   }
 
@@ -269,42 +262,15 @@ export async function GET(req: NextRequest) {
   }
 
   try {
-    const response = await fetch(
-      `https://api.tcgapi.dev/v1/cards/${providerId}/prices`,
-      {
-        headers: { "X-API-Key": key },
-        cache: "no-store",
-        signal: AbortSignal.timeout(12000),
-      }
-    );
-
-    if (!response.ok) {
-      return reply("Market pricing is temporarily unavailable.", 502);
-    }
-
-    const json: unknown = await response.json();
-
-    const data =
-      json && typeof json === "object" && "data" in json
-        ? (json as { data: unknown }).data
-        : null;
-
-    const rows: PriceRow[] = Array.isArray(data)
-      ? (data as PriceRow[])
-      : data && typeof data === "object"
-        ? [data as PriceRow]
-        : [];
+    const rows = await getMarketRows(providerId);
 
     const exact = rows.filter(
       (row) =>
-        printingKind(row.printing) === kind &&
-        typeof row.market_price === "number" &&
-        Number.isFinite(row.market_price) &&
-        row.market_price >= 0
+        printingKind(row.printing) === kind
     );
 
     // Never guess when the exact printing is ambiguous.
-    if (exact.length !== 1) {
+    if (exact.length !== 1 || exact[0].market_price === null) {
       return reply(
         "No unambiguous market price is available for this exact printing."
       );
@@ -343,6 +309,6 @@ export async function GET(req: NextRequest) {
       error instanceof Error ? error.message : error
     );
 
-    return reply("Market pricing is temporarily unavailable.", 502);
+    return reply("Market pricing is temporarily unavailable.", marketErrorStatus(error));
   }
 }
