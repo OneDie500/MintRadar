@@ -3,6 +3,7 @@ import {
   NextResponse,
 } from "next/server";
 import { createClient } from "@supabase/supabase-js";
+import { getCardSetDisplay, getCardSetSearchAliases, findTranslatedSetMatches } from "../../../../lib/card-set-identity";
 
 type CardRow = {
   external_id: string;
@@ -37,6 +38,9 @@ type NormalizedCard = {
   name: string | null;
   set_name: string | null;
   set_id: string | null;
+  set_display_name: string;
+  english_counterpart: string | null;
+  set_search_aliases: string[];
   card_number: string | null;
   category: "Pokemon";
   rarity: string | null;
@@ -280,14 +284,18 @@ export async function GET(
     const supabase =
       getSupabaseClient();
 
+    const fraction = query.normalize("NFKC").match(/\b(\d+)\s*\/\s*(\d+)\b/);
+    const searchQuery = fraction ? query.normalize("NFKC").replace(fraction[0], fraction[1]) : query;
     const setCandidates =
       await findMatchingSets(
         supabase,
-        query
+        searchQuery
       );
 
     const bestSetCandidate =
-      setCandidates[0] || null;
+      setCandidates.find(candidate => isConfidentSetMatch(searchQuery, candidate)) || null;
+    let interpretedSets: SetRow[] = [];
+    let interpretedCardText = searchQuery;
 
     // Only let a set take over the search when the user's query
     // contains the complete set name/code. Loose partial matches
@@ -295,8 +303,9 @@ export async function GET(
     // hijack a normal card-name search such as "Ancient Mew".
     const bestSet =
       bestSetCandidate &&
+      !fraction &&
       isConfidentSetMatch(
-        query,
+        searchQuery,
         bestSetCandidate
       )
         ? bestSetCandidate
@@ -305,14 +314,44 @@ export async function GET(
     const cardTextWithinSet =
       bestSet
         ? extractCardText(
-            query,
+            searchQuery,
             bestSet
           )
         : "";
 
     let matchingCards: CardRow[] = [];
 
-    if (bestSet) {
+    const aliasPieces = normalizeText(searchQuery).split(" ");
+    let aliasMatch: { phrase: string; ids: string[]; japaneseOnly: boolean } | null = null;
+    for (let size = aliasPieces.length; size >= 1 && !aliasMatch; size--) {
+      for (let i = 0; i <= aliasPieces.length - size; i++) {
+        const phrase = aliasPieces.slice(i, i + size).join(" ");
+        const matches = findTranslatedSetMatches(phrase);
+        if (!matches.length) continue;
+        const japaneseOnly = matches.every(m =>
+          phrase !== normalizeText(m.englishCounterpart) &&
+          phrase !== normalizeText(m.setId) && phrase !== "neo"
+        );
+        aliasMatch = { phrase, ids: matches.map(m => m.setId), japaneseOnly };
+        break;
+      }
+    }
+    if (aliasMatch) {
+      const { data, error } = await supabase.from("catalog_sets")
+        .select("external_id,data_source,name,code,language")
+        .eq("category", "Pokemon").eq("data_source", "tcgdex")
+        .in("external_id", aliasMatch.ids);
+      if (error) throw new Error(`Pokémon alias set lookup failed: ${error.message}`);
+      const sets = ((data ?? []) as SetRow[]).filter(set =>
+        (!languageFilter || set.language === languageFilter) &&
+        (!aliasMatch!.japaneseOnly || set.language === "JP"));
+      const text = (` ${normalizeText(searchQuery)} `)
+        .replace(` ${aliasMatch.phrase} `, " ").trim();
+      interpretedSets = sets;
+      interpretedCardText = text;
+      const groups = await Promise.all(sets.map(set => searchWithinSet(supabase, set, text)));
+      matchingCards = balanceCardsByLanguage(mergeCardRows(...groups));
+    } else if (bestSet) {
       // EN and JP sets can share a TCGdex ID while having different names.
       // A search for either localized set name or its code must discover
       // both printings, unless a language was explicitly requested.
@@ -329,6 +368,8 @@ export async function GET(
 
       const sets = ((equivalentSets.data ?? []) as SetRow[])
         .filter((set) => !languageFilter || set.language === languageFilter);
+      interpretedSets = sets;
+      interpretedCardText = cardTextWithinSet;
       const groups = await Promise.all(
         sets.map((set) => searchWithinSet(supabase, set, cardTextWithinSet))
       );
@@ -352,9 +393,9 @@ export async function GET(
         results,
       });
     } else {
-      const directMatches = await searchCardsByName(supabase, query);
-      const numericSetMatches = await searchNumericSetInterpretations(
-        supabase, query, setCandidates
+      const directMatches = await searchCardsByName(supabase, searchQuery, languageFilter);
+      const numericSetMatches = fraction ? [] : await searchNumericSetInterpretations(
+        supabase, searchQuery, setCandidates
       );
       matchingCards = balanceCardsByLanguage(
         mergeCardRows(directMatches, numericSetMatches)
@@ -365,6 +406,21 @@ export async function GET(
       matchingCards = matchingCards.filter(card => card.language === languageFilter);
     }
 
+    if (fraction) {
+      matchingCards = matchingCards.filter(card => {
+        const parts = (card.card_number ?? "").split("/");
+        const denominator = printedDenominator(card);
+        return normalizeCollectorNumber(parts[0]) === normalizeCollectorNumber(fraction[1]) &&
+          (denominator === null || denominator === normalizeCollectorNumber(fraction[2]));
+      });
+    }
+
+    // Stable sorting preserves language balancing within equal relevance tiers.
+    const rankingText = interpretedCardText.replace(/\b\d+[a-z]*\b/gi, "").trim();
+    matchingCards.sort((a, b) => {
+      const verified = (card: CardRow) => fraction && printedDenominator(card) === normalizeCollectorNumber(fraction[2]) ? 1 : 0;
+      return verified(b) - verified(a) || nameRelevance(b, rankingText) - nameRelevance(a, rankingText);
+    });
     const start =
       (page - 1) * pageSize;
     const end =
@@ -401,38 +457,19 @@ export async function GET(
       hasMore:
         end < matchingCards.length,
 
-      matchedSets:
-        setCandidates
-          .slice(0, 5)
-          .map(
-            (candidate) => ({
-              id:
-                candidate.set.external_id,
-              name:
-                candidate.set.name,
-              language:
-                candidate.set.language,
-              score:
-                candidate.score,
-            })
-          ),
-
-      parsedSearch:
-        bestSet
-          ? {
-              set:
-                bestSet.set.name,
-              language:
-                bestSet.set.language,
-              cardText:
-                cardTextWithinSet ||
-                null,
-            }
-          : {
-              set: null,
-              language: null,
-              cardText: query,
-            },
+      matchedSets: interpretedSets.map(set => ({
+        id: set.external_id,
+        name: getCardSetDisplay({ setId: set.external_id, setName: set.name, language: set.language }).displayName,
+        language: set.language,
+        score: 1000,
+      })),
+      parsedSearch: {
+        set: interpretedSets.length === 1
+          ? getCardSetDisplay({ setId: interpretedSets[0].external_id, setName: interpretedSets[0].name, language: interpretedSets[0].language }).displayName
+          : null,
+        language: languageFilter ?? (interpretedSets.length && interpretedSets.every(set => set.language === interpretedSets[0].language) ? interpretedSets[0].language : null),
+        cardText: interpretedCardText || null,
+      },
 
       results: enrichedResults,
     });
@@ -561,6 +598,42 @@ async function findMatchingSets(
   );
 }
 
+// Only explicitly known printed denominators; catalog card_count is not equivalent.
+function printedDenominator(card: CardRow): string | null {
+  const parts = (card.card_number ?? "").split("/");
+  if (parts.length === 2 && /^\d+$/.test(parts[1].trim())) {
+    return normalizeCollectorNumber(parts[1]);
+  }
+  if (card.data_source === "tcgdex" && card.language === "EN" &&
+      deriveSetId(card.external_id, card.card_number) === "sv03.5") return "165";
+  return null;
+}
+
+function nameRelevance(card: CardRow, query: string): number {
+  const target = normalizeText(query);
+  if (!target) return 0;
+  const names = [card.name, card.canonical_name].map(name => normalizeText(name ?? ""));
+  if (names.includes(target)) return 3;
+  if (names.some(name => name.startsWith(target + " "))) return 2;
+  if (names.some(name => (" " + name + " ").includes(" " + target + " "))) return 1;
+  return 0;
+}
+
+function normalizeCollectorNumber(value: string): string {
+  return value.trim().toLowerCase().replace(/^0+(?=\d)/, "");
+}
+
+function collectorNumberFilter(value: string): string {
+  const normalized = normalizeCollectorNumber(value);
+  const forms = new Set([value, normalized]);
+  if (/^\d+[a-z]*$/.test(normalized)) {
+    for (let i = 1; i <= 5; i++) forms.add("0".repeat(i) + normalized);
+  }
+  return [...forms].flatMap(form => [
+    `card_number.ilike.${form}`, `card_number.ilike.${form}/%`
+  ]).join(",");
+}
+
 async function searchWithinSet(
   supabase: ReturnType<
     typeof getSupabaseClient
@@ -590,6 +663,7 @@ async function searchWithinSet(
         )}-%`
       );
 
+  const localizedAliases = await discoverLocalizedNameAliases(supabase, cardText.replace(/\b\d+[a-z]*\b/gi, "").trim(), set.language);
   const searchWords =
     normalizeText(cardText)
       .split(" ")
@@ -598,12 +672,16 @@ async function searchWithinSet(
   for (
     const word of searchWords
   ) {
+    if (/^\d+(?:[a-z]+)?$/.test(word)) {
+      request = request.or(collectorNumberFilter(word));
+      continue;
+    }
     const safeWord =
       escapeLikePattern(word);
 
     request =
       request.or(
-        `name.ilike.%${safeWord}%,canonical_name.ilike.%${safeWord}%`
+        [`name.ilike.%${safeWord}%`, `canonical_name.ilike.%${safeWord}%`, ...localizedAliases.map(alias => `name.ilike.%${escapeLikePattern(alias)}%`)].join(",")
       );
   }
 
@@ -705,7 +783,8 @@ async function searchCardsByName(
   supabase: ReturnType<
     typeof getSupabaseClient
   >,
-  query: string
+  query: string,
+  languageFilter: CardRow["language"] | null
 ): Promise<CardRow[]> {
   const words =
     normalizeText(query)
@@ -743,7 +822,6 @@ async function searchCardsByName(
     );
 
   const cardNumber =
-    nameWords.length > 0 &&
     numberTokens.length > 0
       ? numberTokens[
           numberTokens.length - 1
@@ -767,6 +845,8 @@ async function searchCardsByName(
         "Pokemon"
       );
 
+  if (languageFilter) request = request.eq("language", languageFilter);
+
   // Search both the physical/localized card name and the canonical
   // English name produced by MintRadar's multilingual Pokémon sync.
   // This lets a query such as "Pikachu" match Pikachu, ピカチュウ,
@@ -785,13 +865,7 @@ async function searchCardsByName(
   }
 
   if (cardNumber) {
-    request =
-      request.ilike(
-        "card_number",
-        `${escapeLikePattern(
-          cardNumber
-        )}%`
-      );
+    request = request.or(collectorNumberFilter(cardNumber));
   }
 
   const { data, error } =
@@ -1007,7 +1081,12 @@ function mergeCardRows(
 function normalizeCard(
   card: CardRow
 ): NormalizedCard {
+  const identity = { setId: deriveSetId(card.external_id, card.card_number), setName: card.set_name, language: card.language };
+  const display = getCardSetDisplay(identity);
   return {
+    set_display_name: display.displayName,
+    english_counterpart: display.englishCounterpart,
+    set_search_aliases: getCardSetSearchAliases(identity),
     external_id:
       card.external_id,
     data_source: card.data_source || "tcgdex",
@@ -1348,6 +1427,7 @@ function normalizeText(
   value: string
 ) {
   return value
+    .normalize("NFKC")
     .toLowerCase()
     .replace(
       /pokémon/g,

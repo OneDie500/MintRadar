@@ -19,12 +19,12 @@ export default async function CatalogCardPage({
   const printRunRaw = first(params.print_run);
 
   const card = {
-    external_id: first(params.external_id) || "",
-    data_source: first(params.data_source) || "",
+    external_id: (first(params.external_id) || first(params.externalId)) || "",
+    data_source: (first(params.data_source) || first(params.dataSource)) || "",
     name: first(params.name) || "Unknown Collectible",
-    set_name: first(params.set_name) || null,
-    card_number: first(params.card_number) || null,
-    image_url: first(params.image_url) || null,
+    set_name: (first(params.set_name) || first(params.setName)) || null,
+    card_number: (first(params.card_number) || first(params.cardNumber)) || null,
+    image_url: (first(params.image_url) || first(params.imageUrl)) || null,
     category: first(params.category) || null,
     rarity: first(params.rarity) || null,
     edition: first(params.edition) || null,
@@ -45,8 +45,8 @@ export default async function CatalogCardPage({
           ? false
           : null,
     language: first(params.language) || null,
-    canonical_name: first(params.canonical_name) || null,
-    set_id: first(params.set_id) || null,
+    canonical_name: (first(params.canonical_name) || first(params.canonicalName)) || null,
+    set_id: (first(params.set_id) || first(params.setId)) || null,
     variant: first(params.variant) || null,
   };
 
